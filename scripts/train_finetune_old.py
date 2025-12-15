@@ -203,7 +203,7 @@ def main_worker(rank, world_size, use_ddp=True, resume_path=None):
         print("Models loaded successfully!")
     
     # 工具
-    watermarker = SVDWatermarker(step_size=0.05, device=device)  # 保持与测试脚本一致
+    watermarker = SVDWatermarker(step_size=0.15, device=device, min_norm_bound=0.05)
     attacker = SimulatedAttack(sample_rate=16000).to(device)
     
     # 3. 优化器 (只优化 requires_grad=True 的参数)
@@ -329,6 +329,18 @@ def main_worker(rank, world_size, use_ddp=True, resume_path=None):
             # 强制使用 s_wm 生成音频
             # 注意：使用 decoder_model 而不是 decoder（DDP 包装后需要通过 .module 访问）
             recon_wav = decoder_model.inference(vq_post_emb, s_wm)
+
+            # if is_main_process and epoch % 2 ==0:
+            #     print(f"DEBUG: recon_wav.requires_grad = {recon_wav.requires_grad}")
+            #     if not recon_wav.requires_grad:
+            #         raise RuntimeError("Error: inference method returns tensor without gradients! Training cannot proceed.")
+            # --- Step 4: 模拟攻击 ---
+            # attacked_wav = attacker(recon_wav, strength=0.8)
+            attacked_wav = recon_wav
+            
+            # --- Step 5: 重新提取与 Loss ---
+            # 梯度回传路径: decoder -> recon_wav -> attacker -> encoder -> decoder(vq=True) -> o_matrix_rec -> pred_norms
+            # 使用完整的 FACodec 重编码流程提取 spk_emb（与训练开始时一致）
             # out_dict = decoder(
             #     enc_out,
             #     eval_vq=False,
