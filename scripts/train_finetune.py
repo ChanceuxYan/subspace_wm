@@ -10,7 +10,10 @@ from torch.utils.data.distributed import DistributedSampler
 from tqdm import tqdm
 import logging
 
-# --- 路径配置 ---
+# =============================================================================
+# 1. 环境与路径配置
+# =============================================================================
+
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if ROOT not in sys.path:
     sys.path.append(ROOT)
@@ -19,33 +22,62 @@ FACODEC_ROOT = os.path.join(ROOT, "facodec", "naturalspeech3_facodec")
 if FACODEC_ROOT not in sys.path:
     sys.path.append(FACODEC_ROOT)
 
-# --- 模块导入 ---
-from ns3_codec import FACodecEncoder, FACodecDecoder  # noqa: E402
-from modules.decomposition import MatrixDecomposition  # noqa: E402
-from modules.watermarker import SVDWatermarker  # noqa: E402
-from modules.attack import SimulatedAttack  # noqa: E402
-from utils.dataset import AudioDataset  # noqa: E402
-from utils.losses import reconstruction_loss, robust_watermark_loss  # noqa: E402
+from ns3_codec import FACodecEncoder, FACodecDecoder
+from modules.decomposition import MatrixDecomposition
+from utils.dataset import AudioDataset
+from utils.losses import ReconstructionLoss
+from models import WatermarkEncoder, WatermarkDecoder, apply_film
+from utils.wm import (
+    sample_payload_batch,
+    masked_bce_loss,
+    masked_bit_accuracy,
+)
 
-# --- 日志配置 ---
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
-# -----------------------------------------------------------------------------
-# DDP 工具
-# -----------------------------------------------------------------------------
+
+# =============================================================================
+# [CRITICAL FIX] Monkey Patch for "Inplace Operation" Error in DDP
+# =============================================================================
+from ns3_codec.alias_free_torch.resample import UpSample1d
+from ns3_codec.alias_free_torch.filter import LowPassFilter1d
+
+def upsample_forward_patched(self, x):
+    _, C, _ = x.shape
+    x = F.pad(x, (self.pad, self.pad), mode="replicate")
+    # Fix: clone() ensures we use a new tensor, detaching from buffer version history
+    f = self.filter.clone() 
+    x = self.ratio * F.conv_transpose1d(
+        x, f.expand(C, -1, -1), stride=self.stride, groups=C
+    )
+    x = x[..., self.pad_left : -self.pad_right]
+    return x
+
+def lowpass_forward_patched(self, x):
+    _, C, _ = x.shape
+    if self.padding:
+        x = F.pad(x, (self.pad_left, self.pad_right), mode=self.padding_mode)
+    # Fix: clone()
+    f = self.filter.clone()
+    out = F.conv1d(x, f.expand(C, -1, -1), stride=self.stride, groups=C)
+    return out
+
+# Apply Patches
+UpSample1d.forward = upsample_forward_patched
+LowPassFilter1d.forward = lowpass_forward_patched
+# =============================================================================
+
+
 def setup_distributed(rank, world_size, backend='nccl'):
     os.environ['MASTER_ADDR'] = 'localhost'
-    os.environ['MASTER_PORT'] = '12355'
+    os.environ['MASTER_PORT'] = '12388'
     dist.init_process_group(backend=backend, rank=rank, world_size=world_size)
     torch.cuda.set_device(rank)
 
 def cleanup_distributed():
     dist.destroy_process_group()
 
-# -----------------------------------------------------------------------------
-# 训练主逻辑
-# -----------------------------------------------------------------------------
 def main_worker(rank, world_size, use_ddp=True):
-    # 1. 环境初始化
+    # 1. 初始化
     if use_ddp and world_size > 1:
         setup_distributed(rank, world_size)
         device = torch.device(f'cuda:{rank}')
@@ -56,217 +88,363 @@ def main_worker(rank, world_size, use_ddp=True):
         rank = 0
         world_size = 1
 
-    # 2. 配置与超参数
+    # 2. 配置
     TRAIN_CSVS = [
-        "/home/yanjunzhe/data/csvs/train_clean_360.csv",
+        # "/home/yanjunzhe/data/csvs/train_clean_360.csv",
         "/home/yanjunzhe/data/csvs/vctk_train.csv",
     ]
     VAL_CSVS = [
-        "/home/yanjunzhe/data/csvs/dev_clean.csv",
+        # "/home/yanjunzhe/data/csvs/dev_clean.csv",
         "/home/yanjunzhe/data/csvs/vctk_val.csv",
     ]
     
     CKPT_DIR = os.path.join(ROOT, "ckpts")
     os.makedirs(CKPT_DIR, exist_ok=True)
     
-    # 权重路径
     ENC_CKPT = os.path.join(FACODEC_ROOT, "ns3_facodec_encoder.bin")
     DEC_CKPT = os.path.join(FACODEC_ROOT, "ns3_facodec_decoder.bin")
-    DECOMP_CKPT = os.path.join(CKPT_DIR, "decomposition_basis_best.pth") # 你的基底模型
-    
-    # 训练参数
-    EPOCHS = 30
-    BATCH_SIZE = 4       # 单卡 Batch Size
-    ACCUM_STEPS = 4      # 梯度累积步数 -> 等效 Batch = 4 * 4 * GPUs
-    LR = 1e-4
-    LAMBDA_WM = 50.0     # 初始高权重，强迫学习水印
-    STEP_SIZE = 1.0      # 增大步长，增强抗噪区间
-    
-    # 3. 模型加载
-    if is_main_process:
-        logger.info(f"Loading models on {device}...")
+    DECOMP_CKPT = os.path.join(CKPT_DIR, "decomposition_basis_best.pth")
+    if not os.path.exists(DECOMP_CKPT):
+        DECOMP_CKPT = os.path.join(CKPT_DIR, "decomposition_basis_latest.pth")
 
-    # A. Encoder (冻结)
+    EPOCHS = 500
+    BATCH_SIZE = 6
+    ACCUM_STEPS = 4
+    LR = 1e-4
+    # 平衡水印准确率和音质
+    LAMBDA_REC = 2.0  # 重建损失权重（增加以保护音质，特别是高频细节）
+    LAMBDA_WM = 50.0  # 水印损失权重
+    LAMBDA_SPK = 5.0  # 音色相似度损失权重（新增，用于保持音色）
+    # 与小 batch 过拟合实验保持一致，先在 8bit 负载上充分学习并验证泛化，
+    # 后续如果需要更长 payload，可在此基础上逐步增大 MAX_PAYLOAD_BITS 并重新训练。
+    MAX_PAYLOAD_BITS = 16
+    LEN_TOKEN_BITS = 8
+    MIN_PAYLOAD_BITS = 16
+    # 降低水印强度，减少音色变化和音质损失（在保持准确率的前提下尽可能降低）
+    WM_STRENGTH = 0.1  
+    
+    if is_main_process:
+        logging.info("="*50)
+        logging.info(f"STARTING CLEAN TRAINING (End-to-End Verification)")
+        logging.info(f"Applied Inplace-Error Patch: Yes")
+        logging.info(f"Reconstruction Loss: Mel Spectrogram + L1 (保护高频细节)")
+        logging.info(f"WM Strength: {WM_STRENGTH} | Lambda Rec: {LAMBDA_REC} | Lambda WM: {LAMBDA_WM} | Lambda Spk: {LAMBDA_SPK}")
+        logging.info("="*50)
+
+    # 3. 模型
     encoder = FACodecEncoder(ngf=32, up_ratios=[2, 4, 5, 5], out_channels=256)
     encoder.load_state_dict(torch.load(ENC_CKPT, map_location=device))
     encoder.to(device).eval()
 
-    # B. Decomposition (冻结)
     decomp_model = MatrixDecomposition(input_dim=256, num_heads=8, num_tokens=1000, token_dim=32)
     decomp_model.load_state_dict(torch.load(DECOMP_CKPT, map_location=device))
     decomp_model.to(device).eval()
 
-    # C. Decoder (可训练)
     decoder = FACodecDecoder(
         in_channels=256,
         upsample_initial_channel=1024,
         ngf=32,
         up_ratios=[5, 5, 4, 2],
-        vq_num_q_c=2, vq_num_q_p=1, vq_num_q_r=3, vq_dim=256,
-        codebook_dim=8, codebook_size_prosody=10, codebook_size_content=10, codebook_size_residual=10,
-        use_gr_x_timbre=True, use_gr_residual_f0=True, use_gr_residual_phone=True,
+        vq_num_q_c=2,
+        vq_num_q_p=1,
+        vq_num_q_r=3,
+        vq_dim=256,
+        codebook_dim=8,
+        codebook_size_prosody=10,
+        codebook_size_content=10,
+        codebook_size_residual=10,
+        use_gr_x_timbre=True,
+        use_gr_residual_f0=True,
+        use_gr_residual_phone=True,
     )
     decoder.load_state_dict(torch.load(DEC_CKPT, map_location=device))
-    decoder.to(device).train()
+    # 现在完全冻结 FACodec 解码器，只训练水印相关模块（保持原始音质）
+    for param in decoder.parameters():
+        param.requires_grad = False
+    decoder.to(device).eval()
+    # decoder 不需要再包 DDP（没有可训练参数，避免 DDP 报错）
+    decoder_model = decoder
+
+    wm_encoder = WatermarkEncoder(
+        feature_dim=256,
+        hidden_dim=256,
+        max_payload_bits=MAX_PAYLOAD_BITS,
+        len_token_bits=LEN_TOKEN_BITS,
+    ).to(device)
+    wm_decoder = WatermarkDecoder(
+        max_payload_bits=MAX_PAYLOAD_BITS,
+        len_token_bits=LEN_TOKEN_BITS,
+        token_dim=32,
+        num_heads=8,
+        speaker_dim=256,
+        hidden_dim=256,
+    ).to(device)
 
     if use_ddp and world_size > 1:
-        decoder = DDP(decoder, device_ids=[rank], output_device=rank, find_unused_parameters=True)
+        wm_encoder = DDP(wm_encoder, device_ids=[rank], output_device=rank, find_unused_parameters=True)
+        wm_decoder = DDP(wm_decoder, device_ids=[rank], output_device=rank, find_unused_parameters=True)
 
-    # D. 工具组件
-    watermarker = SVDWatermarker(step_size=STEP_SIZE, device=device) 
-    attacker = SimulatedAttack(sample_rate=16000).to(device)
+    wm_encoder_model = wm_encoder.module if isinstance(wm_encoder, DDP) else wm_encoder
+    wm_decoder_model = wm_decoder.module if isinstance(wm_decoder, DDP) else wm_decoder
 
-    # 4. 优化器
-    decoder_model = decoder.module if isinstance(decoder, DDP) else decoder
-    optimizer = torch.optim.AdamW(decoder_model.parameters(), lr=LR)
+    # 初始化重建损失（包含 Mel 频谱损失，保护高频细节）
+    criterion_rec = ReconstructionLoss(sample_rate=16000).to(device)
 
-    # 5. 数据加载
+    # 只优化水印编码/解码器参数
+    optimizer = torch.optim.AdamW(
+        list(wm_encoder.parameters()) + list(wm_decoder.parameters()),
+        lr=LR,
+        weight_decay=1e-5,  # 添加轻微正则化
+    )
+    # 添加学习率调度器：在验证准确率不提升时降低学习率
+    scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
+        optimizer, mode='max', factor=0.5, patience=10, verbose=True, min_lr=1e-6
+    )
+
+    # 4. 数据
     NUM_WORKERS = min(4, os.cpu_count() or 4)
+    
+    # 训练集
     train_dataset = AudioDataset(TRAIN_CSVS, sample_rate=16000, max_len=32000)
     train_sampler = DistributedSampler(train_dataset, num_replicas=world_size, rank=rank, shuffle=True) if use_ddp else None
     train_loader = DataLoader(
-        train_dataset, batch_size=BATCH_SIZE, shuffle=(train_sampler is None),
-        sampler=train_sampler, num_workers=NUM_WORKERS, pin_memory=True, drop_last=True
+        train_dataset, batch_size=BATCH_SIZE, sampler=train_sampler, 
+        shuffle=(train_sampler is None), num_workers=NUM_WORKERS, pin_memory=True, drop_last=True
     )
     
+    # 验证集
     val_dataset = AudioDataset(VAL_CSVS, sample_rate=16000, max_len=32000)
     val_sampler = DistributedSampler(val_dataset, num_replicas=world_size, rank=rank, shuffle=False) if use_ddp else None
     val_loader = DataLoader(
-        val_dataset, batch_size=BATCH_SIZE, shuffle=False, sampler=val_sampler,
-        num_workers=NUM_WORKERS, pin_memory=True
+        val_dataset, batch_size=BATCH_SIZE, sampler=val_sampler,
+        shuffle=False, num_workers=NUM_WORKERS, pin_memory=True, drop_last=False
     )
 
-    if is_main_process:
-        logger.info(f"Start Training: Ep={EPOCHS}, BS={BATCH_SIZE}x{ACCUM_STEPS}, Lambda={LAMBDA_WM}, StepSize={STEP_SIZE}")
+    # 记录最佳指标
+    best_val_acc = -1.0
+    best_val_loss = float('inf')
 
-    # 6. 训练循环
+    # 5. 循环
     for epoch in range(EPOCHS):
         if use_ddp:
             train_sampler.set_epoch(epoch)
         
-        # --- 课程攻击策略 ---
-        # 前5轮：攻击强度 0.0 -> 0.5
-        # 5-20轮：攻击强度 0.5 -> 1.0
-        if epoch < 5:
-            attack_strength = (epoch / 5) * 0.5
-        else:
-            attack_strength = 0.5 + ((epoch - 5) / 15) * 0.5
-        attack_strength = min(1.0, attack_strength)
+        # --- Training ---
+        decoder.eval()
+        wm_encoder.train()
+        wm_decoder.train()
+            
+        loop = tqdm(train_loader, desc=f"Ep {epoch+1}/{EPOCHS} [Clean Train]") if is_main_process else train_loader
         
-        if is_main_process:
-            logger.info(f"Epoch {epoch+1} | Attack Strength: {attack_strength:.2f}")
-
-        decoder.train()
-        loop = tqdm(train_loader, desc=f"Ep {epoch+1} [Train]") if is_main_process else train_loader
-        
-        ep_loss_rec = 0.0
-        ep_loss_wm = 0.0
-        optimizer.zero_grad() # 显式清零
+        ep_loss_rec, ep_loss_wm, ep_loss_spk, ep_acc = 0.0, 0.0, 0.0, 0.0
+        optimizer.zero_grad()
         
         for i, wav in enumerate(loop):
             wav = wav.to(device)
             B = wav.shape[0]
 
-            # >>> 1. 提取原始 Embed >>>
             with torch.no_grad():
                 enc_out = encoder(wav)
                 _, _, _, quantized_buf, spk_emb_orig = decoder(enc_out, eval_vq=False, vq=True)
 
-            # >>> 2. 注入水印 (L2 Norm) >>>
-            _, o_matrix = decomp_model(spk_emb_orig)
-            bits = torch.randint(0, 2, (B, 8)).to(device).float()
-            
-            with torch.no_grad():
-                o_matrix_wm, target_norms = watermarker.embed(o_matrix, bits)
-                s_wm = torch.einsum('bhn,hnd->bhd', o_matrix_wm, decomp_model.tokens).reshape(B, -1)
-
-            # >>> 3. Decoder 生成 >>>
-            out_dict = decoder(
-                enc_out, eval_vq=False, vq=False,
-                quantized=quantized_buf, speaker_embedding=s_wm
+            bits, mask, _ = sample_payload_batch(
+                batch_size=B,
+                max_payload_bits=MAX_PAYLOAD_BITS,
+                len_token_bits=LEN_TOKEN_BITS,
+                min_payload_bits=MIN_PAYLOAD_BITS,
+                device=device,
             )
+
+            wm_out = wm_encoder(bits, mask)
+            spk_emb_mod = apply_film(spk_emb_orig, wm_out["gamma"], wm_out["beta"], strength=WM_STRENGTH)
+            recon_vec, o_matrix = decomp_model(spk_emb_mod)
+
+            # 生成
+            out_dict = decoder(enc_out, eval_vq=False, vq=False, quantized=quantized_buf, speaker_embedding=recon_vec)
             recon_wav = out_dict["audio"]
 
-            # >>> 4. 模拟攻击 (关键路径) >>>
-            # 必须始终经过 attack 层，哪怕 strength=0，以保证计算图一致性
-            attacked_wav = attacker(recon_wav, strength=attack_strength)
+            attacked_wav = recon_wav 
 
-            # >>> 5. 重新提取与 Loss >>>
             enc_out_att = encoder(attacked_wav)
-            spk_emb_rec = torch.mean(enc_out_att, dim=2)
-            
+            _, _, _, _, spk_emb_rec = decoder(enc_out_att, eval_vq=False, vq=True)
             _, o_matrix_rec = decomp_model(spk_emb_rec)
-            pred_norms = torch.norm(o_matrix_rec, p=2, dim=-1) # (B, H)
-            
-            # 使用 Margin Loss
-            loss_wm = robust_watermark_loss(pred_norms, target_norms, step_size=STEP_SIZE)
-            loss_rec = reconstruction_loss(recon_wav, wav)
-            
-            # 加权总 Loss
-            loss_total = (loss_rec + LAMBDA_WM * loss_wm) / ACCUM_STEPS
 
+            wm_logits = wm_decoder(o_matrix_rec, decomp_model.tokens, spk_emb_rec)
+            loss_wm = masked_bce_loss(wm_logits, bits, mask)
+            loss_rec = criterion_rec(recon_wav, wav)  # 使用包含 Mel 频谱损失的重建损失
+            acc = masked_bit_accuracy(wm_logits, bits, mask)
+            
+            # 添加音色相似度损失：确保修改后的 speaker embedding 与原始尽可能相似
+            # 使用余弦相似度损失（1 - cosine_similarity），确保音色变化最小
+            spk_emb_mod_normalized = F.normalize(spk_emb_mod, p=2, dim=1)
+            spk_emb_orig_normalized = F.normalize(spk_emb_orig, p=2, dim=1)
+            cosine_sim = (spk_emb_mod_normalized * spk_emb_orig_normalized).sum(dim=1).mean()
+            loss_spk = 1.0 - cosine_sim  # 转换为损失（越小越好，cosine_sim 接近1时损失接近0）
+            
+            loss_total = (LAMBDA_REC * loss_rec + LAMBDA_WM * loss_wm + LAMBDA_SPK * loss_spk) / ACCUM_STEPS
             loss_total.backward()
             
-            # >>> 6. 梯度累积与更新 >>>
             if (i + 1) % ACCUM_STEPS == 0:
-                # 梯度裁剪
-                torch.nn.utils.clip_grad_norm_(decoder.parameters(), 1.0)
+                # 现在只训练水印编码/解码器，不更新 FACodec decoder
+                trainable_params = list(wm_encoder.parameters()) + list(wm_decoder.parameters())
+                # 放宽梯度裁剪，允许更大的梯度更新（从 1.0 提升到 5.0）
+                torch.nn.utils.clip_grad_norm_(trainable_params, 5.0)
                 optimizer.step()
                 optimizer.zero_grad()
 
-            # 记录 (还原 accum 缩放)
             ep_loss_rec += loss_rec.item()
             ep_loss_wm += loss_wm.item()
+            ep_loss_spk += loss_spk.item()
+            # acc 已经是 float，不需要再 .item()
+            ep_acc += acc
             
             if is_main_process:
-                loop.set_postfix(rec=loss_rec.item(), wm=loss_wm.item())
+                loop.set_postfix(rec=f"{loss_rec.item():.4f}", wm=f"{loss_wm.item():.4f}", spk=f"{loss_spk.item():.4f}", acc=f"{acc:.4f}")
 
-        # -----------------
-        # Epoch 结束处理
-        # -----------------
-        if use_ddp:
-            metrics = torch.tensor([ep_loss_rec, ep_loss_wm], device=device)
-            dist.all_reduce(metrics, op=dist.ReduceOp.SUM)
-            metrics /= world_size
-            avg_rec = metrics[0].item() / len(train_loader)
-            avg_wm = metrics[1].item() / len(train_loader)
+        # --- Validation ---
+        decoder.eval() 
+        wm_encoder.eval()
+        wm_decoder.eval()
+        
+        val_loss_rec, val_loss_wm, val_loss_spk, val_acc = 0.0, 0.0, 0.0, 0.0
+        if is_main_process:
+            val_loop = tqdm(val_loader, desc=f"Ep {epoch+1}/{EPOCHS} [Validation]")
         else:
-            avg_rec = ep_loss_rec / len(train_loader)
-            avg_wm = ep_loss_wm / len(train_loader)
+            val_loop = val_loader
+            
+        with torch.no_grad():
+            for wav in val_loop:
+                wav = wav.to(device)
+                B = wav.shape[0]
+                
+                enc_out = encoder(wav)
+                _, _, _, quantized_buf, spk_emb_orig = decoder(enc_out, eval_vq=False, vq=True)
+
+                bits, mask, _ = sample_payload_batch(
+                    batch_size=B,
+                    max_payload_bits=MAX_PAYLOAD_BITS,
+                    len_token_bits=LEN_TOKEN_BITS,
+                    min_payload_bits=MIN_PAYLOAD_BITS,
+                    device=device,
+                )
+
+                wm_out = wm_encoder(bits, mask)
+                spk_emb_mod = apply_film(spk_emb_orig, wm_out["gamma"], wm_out["beta"], strength=WM_STRENGTH)
+                recon_vec, o_matrix = decomp_model(spk_emb_mod)
+                
+                out_dict = decoder(enc_out, eval_vq=False, vq=False, quantized=quantized_buf, speaker_embedding=recon_vec)
+                recon_wav = out_dict["audio"]
+                
+                enc_out_att = encoder(recon_wav)
+                _, _, _, _, spk_emb_rec = decoder(enc_out_att, eval_vq=False, vq=True)
+                _, o_matrix_rec = decomp_model(spk_emb_rec)
+                
+                wm_logits = wm_decoder(o_matrix_rec, decomp_model.tokens, spk_emb_rec)
+                v_loss_wm = masked_bce_loss(wm_logits, bits, mask)
+                v_loss_rec = criterion_rec(recon_wav, wav)  # 使用包含 Mel 频谱损失的重建损失
+                v_acc = masked_bit_accuracy(wm_logits, bits, mask)
+                
+                # 验证阶段的音色相似度损失
+                spk_emb_mod_normalized = F.normalize(spk_emb_mod, p=2, dim=1)
+                spk_emb_orig_normalized = F.normalize(spk_emb_orig, p=2, dim=1)
+                v_cosine_sim = (spk_emb_mod_normalized * spk_emb_orig_normalized).sum(dim=1).mean()
+                v_loss_spk = 1.0 - v_cosine_sim
+                
+                val_loss_rec += v_loss_rec.item()
+                val_loss_wm += v_loss_wm.item()
+                val_loss_spk += v_loss_spk.item()
+                # v_acc 同样是 float
+                val_acc += v_acc
+
+        # --- Aggregation & Saving ---
+        if use_ddp:
+            # Aggregate Train
+            tr_metrics = torch.tensor([ep_loss_rec, ep_loss_wm, ep_loss_spk, ep_acc], device=device)
+            dist.all_reduce(tr_metrics, op=dist.ReduceOp.SUM)
+            tr_metrics /= world_size
+            avg_tr_rec = tr_metrics[0].item() / len(train_loader)
+            avg_tr_wm = tr_metrics[1].item() / len(train_loader)
+            avg_tr_spk = tr_metrics[2].item() / len(train_loader)
+            avg_tr_acc = tr_metrics[3].item() / len(train_loader)
+            
+            # Aggregate Val
+            val_metrics = torch.tensor([val_loss_rec, val_loss_wm, val_loss_spk, val_acc], device=device)
+            dist.all_reduce(val_metrics, op=dist.ReduceOp.SUM)
+            val_metrics /= world_size
+            avg_val_rec = val_metrics[0].item() / len(val_loader)
+            avg_val_wm = val_metrics[1].item() / len(val_loader)
+            avg_val_spk = val_metrics[2].item() / len(val_loader)
+            avg_val_acc = val_metrics[3].item() / len(val_loader)
+        else:
+            avg_tr_rec = ep_loss_rec / len(train_loader)
+            avg_tr_wm = ep_loss_wm / len(train_loader)
+            avg_tr_spk = ep_loss_spk / len(train_loader)
+            avg_tr_acc = ep_acc / len(train_loader)
+            
+            avg_val_rec = val_loss_rec / len(val_loader)
+            avg_val_wm = val_loss_wm / len(val_loader)
+            avg_val_spk = val_loss_spk / len(val_loader)
+            avg_val_acc = val_acc / len(val_loader)
+
+        # 计算总验证 Loss 用于比较
+        avg_val_total = LAMBDA_REC * avg_val_rec + LAMBDA_WM * avg_val_wm
 
         if is_main_process:
-            logger.info(f"Train | Rec: {avg_rec:.5f} | WM: {avg_wm:.5f}")
+            logging.info(
+                f"Ep {epoch+1} | "
+                f"Train[Rec:{avg_tr_rec:.4f} WM:{avg_tr_wm:.4f} Spk:{avg_tr_spk:.4f} Acc:{avg_tr_acc:.4f}] | "
+                f"Val[Rec:{avg_val_rec:.4f} WM:{avg_val_wm:.4f} Spk:{avg_val_spk:.4f} Acc:{avg_val_acc:.4f} Total:{avg_val_total:.4f}]"
+            )
+            # 使用验证准确率更新学习率（scheduler 期望更高的值更好，所以用 acc）
+            scheduler.step(avg_val_acc)
             
-            # 保存
-            if (epoch + 1) % 5 == 0:
-                save_path = os.path.join(CKPT_DIR, f"finetuned_decoder_epoch{epoch+1}.pth")
-                torch.save(decoder_model.state_dict(), save_path)
-                logger.info(f"Saved checkpoint: {save_path}")
+            ckpt_payload = {
+                "decoder": decoder_model.state_dict(),
+                "wm_encoder": wm_encoder_model.state_dict(),
+                "wm_decoder": wm_decoder_model.state_dict(),
+            }
+
+            # 1. 保存 Latest
+            # save_path = os.path.join(CKPT_DIR, "decoder_latest_16+spk.pth")
+            save_path = os.path.join(CKPT_DIR, "1227.pth")
+            torch.save(ckpt_payload, save_path)
             
-            # 保存最新版
-            torch.save(decoder_model.state_dict(), os.path.join(CKPT_DIR, "finetuned_decoder_last.pth"))
+            # 2. 保存 Best Acc
+            if avg_val_acc > best_val_acc:
+                best_val_acc = avg_val_acc
+                # save_path = os.path.join(CKPT_DIR, "decoder_best_acc_16+spk.pth")
+                save_path = os.path.join(CKPT_DIR, "1227bestacc.pth")
+                torch.save(ckpt_payload, save_path)
+                logging.info(f"✨ New Best Acc: {best_val_acc:.4f} saved to {save_path}")
+
+            # 3. 保存 Best Loss
+            if avg_val_total < best_val_loss:
+                best_val_loss = avg_val_total
+                # save_path = os.path.join(CKPT_DIR, "decoder_best_loss_16+spk.pth")
+                save_path = os.path.join(CKPT_DIR, "1227bestloss.pth")
+                torch.save(ckpt_payload, save_path)
+                logging.info(f"📉 New Best Loss: {best_val_loss:.4f} saved to {save_path}")
+
+            # # 4. 定期备份
+            # if (epoch + 1) % 5 == 0:
+            #     bk_path = os.path.join(CKPT_DIR, f"finetuned_decoder_epoch{epoch+1}.pth")
+            #     torch.save(ckpt_payload, bk_path)
 
     if use_ddp:
         cleanup_distributed()
 
-# -----------------------------------------------------------------------------
-# 入口
-# -----------------------------------------------------------------------------
 def main():
     import argparse
     parser = argparse.ArgumentParser()
     parser.add_argument('--gpus', type=int, default=None)
     parser.add_argument('--use_ddp', action='store_true')
+    parser.add_argument('--local_rank', type=int, default=-1) 
     args = parser.parse_args()
-
     world_size = torch.cuda.device_count() if args.gpus is None else args.gpus
-    
     if world_size > 1 or args.use_ddp:
         import torch.multiprocessing as mp
-        try:
-            mp.set_start_method('spawn', force=True)
-        except RuntimeError:
-            pass
+        try: mp.set_start_method('spawn', force=True)
+        except RuntimeError: pass
         mp.spawn(main_worker, args=(world_size, True), nprocs=world_size, join=True)
     else:
         main_worker(0, 1, False)

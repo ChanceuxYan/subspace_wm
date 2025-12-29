@@ -21,8 +21,41 @@ if FACODEC_ROOT not in sys.path:
 
 from ns3_codec import FACodecEncoder, FACodecDecoder  # noqa: E402
 from modules.decomposition import MatrixDecomposition  # noqa: E402
-from modules.watermarker import SVDWatermarker  # noqa: E402
 from utils.dataset import AudioDataset  # noqa: E402
+from models import WatermarkEncoder, WatermarkDecoder, apply_film  # noqa: E402
+from utils.wm import sample_payload_batch, masked_bit_accuracy  # noqa: E402
+
+# =============================================================================
+# 与训练脚本保持一致的 FACodec monkey patch（修复 inplace 报错）
+# 仅用于向前推理，不影响数值结果
+# =============================================================================
+import torch.nn.functional as F  # noqa: E402
+from ns3_codec.alias_free_torch.resample import UpSample1d  # noqa: E402
+from ns3_codec.alias_free_torch.filter import LowPassFilter1d  # noqa: E402
+
+
+def _upsample_forward_patched(self, x):
+    _, C, _ = x.shape
+    x = F.pad(x, (self.pad, self.pad), mode="replicate")
+    f = self.filter.clone()
+    x = self.ratio * torch.nn.functional.conv_transpose1d(
+        x, f.expand(C, -1, -1), stride=self.stride, groups=C
+    )
+    x = x[..., self.pad_left : -self.pad_right]
+    return x
+
+
+def _lowpass_forward_patched(self, x):
+    _, C, _ = x.shape
+    if self.padding:
+        x = F.pad(x, (self.pad_left, self.pad_right), mode=self.padding_mode)
+    f = self.filter.clone()
+    out = torch.nn.functional.conv1d(x, f.expand(C, -1, -1), stride=self.stride, groups=C)
+    return out
+
+
+UpSample1d.forward = _upsample_forward_patched
+LowPassFilter1d.forward = _lowpass_forward_patched
 
 
 def snr_db(x, y):
@@ -41,15 +74,19 @@ def evaluate_dataset(
     encoder,
     decoder,
     decomp_model,
-    watermarker,
+    wm_encoder,
+    wm_decoder,
     device,
-    step_size=0.5,
+    max_payload_bits=64,
+    len_token_bits=8,
+    min_payload_bits=8,
+    wm_strength=0.1,
     save_dir=None,
     num_save=0,
     sample_rate=16000,
 ):
-    total_bits = 0
-    correct_bits = 0
+    total_bits = 0.0
+    correct_bits = 0.0
     snr_list = []
     l1_list = []
     saved = 0
@@ -63,21 +100,50 @@ def evaluate_dataset(
             enc_out = encoder(wav)
             _, _, _, quantized_buf, spk_emb_orig = decoder(enc_out, eval_vq=False, vq=True)
 
-            # 分解并嵌入水印
-            _, o_matrix = decomp_model(spk_emb_orig)
-            bits = torch.randint(0, 2, (B, 8), device=device).float()
-            o_matrix_wm, target_norms = watermarker.embed(o_matrix, bits)
-            s_wm = torch.einsum("bhn,hnd->bhd", o_matrix_wm, decomp_model.tokens).reshape(B, -1)
+            # 采样 payload
+            bits, mask, _ = sample_payload_batch(
+                batch_size=B,
+                max_payload_bits=max_payload_bits,
+                len_token_bits=len_token_bits,
+                min_payload_bits=min_payload_bits,
+                device=device,
+            )
 
-            # 生成带水印音频
+            # 先得到两种“无水印”重构：
+            # 1) 仅 FACodec（不经过分解）的纯重构：用于检查 finetuned decoder / codec 本身音质
+            out_dict_codec = decoder(
+                enc_out,
+                eval_vq=False,
+                vq=False,
+                quantized=quantized_buf,
+                speaker_embedding=spk_emb_orig,
+            )
+            recon_wav_codec = out_dict_codec["audio"]
+
+            # 2) 经过分解模型但不加水印的重构：用于与加水印版本做 A/B 对比
+            recon_vec_clean, _ = decomp_model(spk_emb_orig)
+            out_dict_clean = decoder(
+                enc_out,
+                eval_vq=False,
+                vq=False,
+                quantized=quantized_buf,
+                speaker_embedding=recon_vec_clean,
+            )
+            recon_wav_clean = out_dict_clean["audio"]
+
+            # 嵌入：FiLM 调制分解特征 -> 生成带水印版本
+            wm_out = wm_encoder(bits, mask)
+            spk_emb_mod = apply_film(spk_emb_orig, wm_out["gamma"], wm_out["beta"], strength=wm_strength)
+            recon_vec, _ = decomp_model(spk_emb_mod)
+
             out_dict = decoder(
                 enc_out,
                 eval_vq=False,
                 vq=False,
                 quantized=quantized_buf,
-                speaker_embedding=s_wm,
+                speaker_embedding=recon_vec,
             )
-            wm_wav = out_dict["audio"]  # (B, 1, T_gen)
+            wm_wav = out_dict["audio"]
 
             # 对齐长度（裁剪或填充）
             orig_len = wav.shape[-1]
@@ -88,13 +154,28 @@ def evaluate_dataset(
                 pad_len = orig_len - gen_len
                 wm_wav = torch.nn.functional.pad(wm_wav, (0, pad_len))
 
+            # 对齐 clean 重构版本长度
+            gen_len_clean = recon_wav_clean.shape[-1]
+            if gen_len_clean > orig_len:
+                recon_wav_clean = recon_wav_clean[..., :orig_len]
+            elif gen_len_clean < orig_len:
+                pad_len_clean = orig_len - gen_len_clean
+                recon_wav_clean = torch.nn.functional.pad(recon_wav_clean, (0, pad_len_clean))
+
+            # 对齐 codec-only 重构版本长度
+            gen_len_codec = recon_wav_codec.shape[-1]
+            if gen_len_codec > orig_len:
+                recon_wav_codec = recon_wav_codec[..., :orig_len]
+            elif gen_len_codec < orig_len:
+                pad_len_codec = orig_len - gen_len_codec
+                recon_wav_codec = torch.nn.functional.pad(recon_wav_codec, (0, pad_len_codec))
+
             # 保存音频样本（随机抽取）
             if save_dir and saved < num_save:
                 os.makedirs(save_dir, exist_ok=True)
                 for i in range(B):
                     if saved >= num_save:
                         break
-                    # 简单抽样：按概率或直接取
                     if num_save < len(loader.dataset):
                         keep = random.random() < (num_save / max(1, len(loader.dataset)))
                     else:
@@ -107,6 +188,16 @@ def evaluate_dataset(
                         sample_rate,
                     )
                     sf.write(
+                        os.path.join(save_dir, f"sample_{saved}_codec_only.wav"),
+                        recon_wav_codec[i, 0].cpu().numpy(),
+                        sample_rate,
+                    )
+                    sf.write(
+                        os.path.join(save_dir, f"sample_{saved}_recon_nwm.wav"),
+                        recon_wav_clean[i, 0].cpu().numpy(),
+                        sample_rate,
+                    )
+                    sf.write(
                         os.path.join(save_dir, f"sample_{saved}_watermarked.wav"),
                         wm_wav[i, 0].cpu().numpy(),
                         sample_rate,
@@ -115,14 +206,12 @@ def evaluate_dataset(
 
             # 重新编码以提取水印
             enc_out_wm = encoder(wm_wav)
-            spk_emb_wm = torch.mean(enc_out_wm, dim=2)
-            _, o_matrix_rec = decomp_model(spk_emb_wm)
-            pred_norms = torch.norm(o_matrix_rec, p=2, dim=-1)
-            extracted_bits = torch.floor(pred_norms / step_size).long() % 2
-            bits_int = bits.long()
+            _, _, _, _, spk_emb_rec = decoder(enc_out_wm, eval_vq=False, vq=True)
+            _, o_matrix_rec = decomp_model(spk_emb_rec)
+            wm_logits = wm_decoder(o_matrix_rec, decomp_model.tokens, spk_emb_rec)
 
-            correct_bits += (extracted_bits == bits_int).sum().item()
-            total_bits += bits.numel()
+            correct_bits += masked_bit_accuracy(wm_logits, bits, mask) * mask.sum().item()
+            total_bits += mask.sum().item()
 
             # 音质指标
             snr_batch = snr_db(wav, wm_wav).cpu()
@@ -130,10 +219,7 @@ def evaluate_dataset(
             snr_list.append(snr_batch)
             l1_list.append(l1_batch)
 
-    if total_bits == 0:
-        bit_acc = 0.0
-    else:
-        bit_acc = correct_bits / total_bits
+    bit_acc = correct_bits / max(total_bits, 1e-6)
 
     snr_all = torch.cat(snr_list) if snr_list else torch.tensor([])
     l1_all = torch.cat(l1_list) if l1_list else torch.tensor([])
@@ -154,8 +240,9 @@ def main():
     parser.add_argument(
         "--ckpt_decoder",
         type=str,
-        default=os.path.join(ROOT, "ckpts", "finetuned_decoder_epoch10.pth"),
-        help="Path to decoder checkpoint",
+        # 与 train_finetune.py 中保存的一致：优先加载 best_acc 模型
+        default=os.path.join(ROOT, "ckpts", "decoder_best_acc_16+spk.pth"),
+        help="Path to finetuned decoder checkpoint (default: best_acc)",
     )
     parser.add_argument(
         "--ckpt_decomp",
@@ -176,15 +263,9 @@ def main():
         help="Number of dataloader workers",
     )
     parser.add_argument(
-        "--step_size",
-        type=float,
-        default=0.5,
-        help="Watermark step size (must match training/testing)",
-    )
-    parser.add_argument(
         "--save_dir",
         type=str,
-        default=None,
+        default="/home/yanjunzhe/project/WM_V1/subspace_wm/sanity_16bit_spk_audios",
         help="Directory to save sample audios (clean + watermarked)",
     )
     parser.add_argument(
@@ -193,19 +274,44 @@ def main():
         default=10,
         help="Number of samples to save per dataset",
     )
+    parser.add_argument(
+        "--max_payload_bits",
+        type=int,
+        # 需与 train_finetune.py 中训练配置保持一致（默认 8bit）
+        default=16,
+        help="最大 payload 长度（比特），需与训练时一致",
+    )
+    parser.add_argument(
+        "--len_token_bits",
+        type=int,
+        default=8,
+        help="长度编码使用的比特数（训练时为 8）",
+    )
+    parser.add_argument(
+        "--min_payload_bits",
+        type=int,
+        default=16,
+        help="最小 payload 长度（比特），训练时为 8",
+    )
+    parser.add_argument(
+        "--wm_strength",
+        type=float,
+        default=0.08,
+        help="FiLM 调制强度（需与训练时一致，默认 0.06）",
+    )
     args = parser.parse_args()
 
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
     print(f"Using device: {device}")
 
     # 加载模型
     ENC_CKPT = os.path.join(FACODEC_ROOT, "ns3_facodec_encoder.bin")
-    DEC_CKPT = args.ckpt_decoder
+    WM_CKPT = args.ckpt_decoder  # 训练好的 ckpt（包含 decoder + wm_encoder + wm_decoder）
 
     if not os.path.exists(ENC_CKPT):
         raise FileNotFoundError(f"FACodec encoder not found: {ENC_CKPT}")
-    if not os.path.exists(DEC_CKPT):
-        raise FileNotFoundError(f"Decoder checkpoint not found: {DEC_CKPT}")
+    if not os.path.exists(WM_CKPT):
+        raise FileNotFoundError(f"Watermark checkpoint not found: {WM_CKPT}")
 
     # 分解模型 ckpt 选择
     if args.ckpt_decomp:
@@ -218,10 +324,12 @@ def main():
         raise FileNotFoundError(f"Decomposition checkpoint not found: {DECOMP_CKPT}")
 
     print("Loading models...")
+    # 1. FACodec Encoder（始终从官方二进制加载）
     encoder = FACodecEncoder(ngf=32, up_ratios=[2, 4, 5, 5], out_channels=256)
     encoder.load_state_dict(torch.load(ENC_CKPT, map_location=device))
     encoder.to(device).eval()
 
+    # 2. 初始化 Decoder 和 Watermark 模块结构
     decoder = FACodecDecoder(
         in_channels=256,
         upsample_initial_channel=1024,
@@ -239,14 +347,49 @@ def main():
         use_gr_residual_f0=True,
         use_gr_residual_phone=True,
     )
-    decoder.load_state_dict(torch.load(DEC_CKPT, map_location=device))
+    wm_encoder = WatermarkEncoder(
+        feature_dim=256,
+        hidden_dim=256,
+        max_payload_bits=args.max_payload_bits,
+        len_token_bits=args.len_token_bits,
+    )
+    wm_decoder = WatermarkDecoder(
+        max_payload_bits=args.max_payload_bits,
+        len_token_bits=args.len_token_bits,
+        token_dim=32,
+        num_heads=8,
+        speaker_dim=256,
+        hidden_dim=256,
+    )
+
+    # 3. 从训练好的 ckpt 加载权重（与 train_finetune.py 保存格式一致）
+    print(f"Loading checkpoint from: {WM_CKPT}")
+    ckpt_obj = torch.load(WM_CKPT, map_location=device)
+    if isinstance(ckpt_obj, dict) and "decoder" in ckpt_obj:
+        decoder.load_state_dict(ckpt_obj["decoder"])
+        if "wm_encoder" in ckpt_obj:
+            wm_encoder.load_state_dict(ckpt_obj["wm_encoder"], strict=True)
+            print("✓ Loaded wm_encoder from checkpoint")
+        else:
+            raise ValueError(f"Checkpoint {WM_CKPT} missing 'wm_encoder' key")
+        if "wm_decoder" in ckpt_obj:
+            wm_decoder.load_state_dict(ckpt_obj["wm_decoder"], strict=True)
+            print("✓ Loaded wm_decoder from checkpoint")
+        else:
+            raise ValueError(f"Checkpoint {WM_CKPT} missing 'wm_decoder' key")
+        print("✓ Loaded decoder from checkpoint (frozen FACodec weights)")
+    else:
+        raise ValueError(
+            f"Checkpoint {WM_CKPT} format error: expected dict with 'decoder', 'wm_encoder', 'wm_decoder' keys"
+        )
+
     decoder.to(device).eval()
+    wm_encoder.to(device).eval()
+    wm_decoder.to(device).eval()
 
     decomp_model = MatrixDecomposition(input_dim=256, num_heads=8, num_tokens=1000, token_dim=32)
     decomp_model.load_state_dict(torch.load(DECOMP_CKPT, map_location=device))
     decomp_model.to(device).eval()
-
-    watermarker = SVDWatermarker(step_size=args.step_size, device=device)
 
     datasets = [
         ("/home/yanjunzhe/data/csvs/vctk_val.csv", "vctk_val"),
@@ -272,9 +415,13 @@ def main():
             encoder=encoder,
             decoder=decoder,
             decomp_model=decomp_model,
-            watermarker=watermarker,
+            wm_encoder=wm_encoder,
+            wm_decoder=wm_decoder,
             device=device,
-            step_size=args.step_size,
+            max_payload_bits=args.max_payload_bits,
+            len_token_bits=args.len_token_bits,
+            min_payload_bits=args.min_payload_bits,
+            wm_strength=args.wm_strength,
             save_dir=os.path.join(args.save_dir, name) if args.save_dir else None,
             num_save=args.num_save,
         )
